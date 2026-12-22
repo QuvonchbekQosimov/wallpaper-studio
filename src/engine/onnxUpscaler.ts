@@ -6,6 +6,13 @@ export const ONNX_CACHE_NAME = 'wallpaper-studio-onnx-models-v1'
 export const ONNX_TILE_SIZE = 256
 export const ONNX_TILE_OVERLAP = 16
 export const ONNX_AI_MIN_SCALE = 1.5
+export const DEFAULT_ONNX_MODEL_NAME = 'realesr-general-x4v3.onnx'
+export const DEFAULT_ONNX_MODEL_URL =
+  'https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx'
+
+export function hasWebGpuSupport(): boolean {
+  return typeof navigator !== 'undefined' && 'gpu' in navigator && Boolean((navigator as { gpu?: unknown }).gpu)
+}
 
 export interface OnnxUpscaleProgress {
   completedTiles: number
@@ -54,26 +61,34 @@ async function requestPersistentStorage(): Promise<void> {
   }
 }
 
+export interface ModelDownloadProgress {
+  percent: number
+  loadedBytes: number
+  totalBytes: number
+}
+
 export async function loadModelWithCache(
   url: string,
   onStatus?: (msg: string) => void,
+  onProgress?: (progress: ModelDownloadProgress) => void,
 ): Promise<{ bytes: Uint8Array; info: StoredModelInfo }> {
   const trimmed = url.trim()
   if (!trimmed) {
-    throw new Error('Model URL kiritilmagan')
+    throw new Error('Model URL is empty')
   }
 
   await requestPersistentStorage()
 
+  const name = trimmed.split('/').pop()?.split('?')[0] || 'model.onnx'
   const cacheSupported = typeof caches !== 'undefined'
   if (cacheSupported) {
     try {
       const cache = await caches.open(ONNX_CACHE_NAME)
       const cached = await cache.match(trimmed)
       if (cached) {
-        onStatus?.('Model keshdan o‘qilmoqda...')
+        onStatus?.('Loading model from cache...')
         const buf = await cached.arrayBuffer()
-        const name = trimmed.split('/').pop()?.split('?')[0] || 'model.onnx'
+        onProgress?.({ percent: 100, loadedBytes: buf.byteLength, totalBytes: buf.byteLength })
         return {
           bytes: new Uint8Array(buf),
           info: { name, sizeBytes: buf.byteLength, source: 'url', url: trimmed },
@@ -84,28 +99,62 @@ export async function loadModelWithCache(
     }
   }
 
-  onStatus?.('Model yuklab olinmoqda...')
+  onStatus?.('Downloading AI model...')
   const response = await fetch(trimmed)
   if (!response.ok) {
-    throw new Error(`Model yuklab bo‘lmadi: HTTP ${response.status} ${response.statusText}`)
+    throw new Error(`Failed to download model: HTTP ${response.status} ${response.statusText}`)
   }
 
-  const cloneForCache = cacheSupported ? response.clone() : null
-  const buf = await response.arrayBuffer()
+  const contentLength = Number(response.headers.get('content-length') || 0)
+  let bytes: Uint8Array
 
-  if (cloneForCache) {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let loaded = 0
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        chunks.push(value)
+        loaded += value.byteLength
+        const total = contentLength > 0 ? contentLength : loaded
+        const percent = contentLength > 0 ? Math.min(99, Math.round((loaded / contentLength) * 100)) : 0
+        onProgress?.({ percent, loadedBytes: loaded, totalBytes: total })
+      }
+    }
+
+    bytes = new Uint8Array(loaded)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    onProgress?.({ percent: 100, loadedBytes: loaded, totalBytes: loaded })
+  } else {
+    const buf = await response.arrayBuffer()
+    bytes = new Uint8Array(buf)
+    onProgress?.({ percent: 100, loadedBytes: bytes.byteLength, totalBytes: bytes.byteLength })
+  }
+
+  if (cacheSupported) {
     try {
       const cache = await caches.open(ONNX_CACHE_NAME)
-      await cache.put(trimmed, cloneForCache)
+      await cache.put(
+        trimmed,
+        new Response(bytes.slice().buffer, {
+          headers: { 'Content-Type': 'application/octet-stream' },
+        }),
+      )
     } catch {
       // Cache quota to'lsa e'tiborsiz qoldiramiz
     }
   }
 
-  const name = trimmed.split('/').pop()?.split('?')[0] || 'model.onnx'
   return {
-    bytes: new Uint8Array(buf),
-    info: { name, sizeBytes: buf.byteLength, source: 'url', url: trimmed },
+    bytes,
+    info: { name, sizeBytes: bytes.byteLength, source: 'url', url: trimmed },
   }
 }
 
@@ -163,7 +212,7 @@ async function createSessionWithFallback(
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new DOMException('ONNX upscale bekor qilindi', 'AbortError')
+    throw new DOMException('ONNX upscale canceled', 'AbortError')
   }
 }
 

@@ -15,10 +15,12 @@ import {
   type ImageExportFormat,
 } from '../engine/imagePipeline.ts'
 import {
+  DEFAULT_ONNX_MODEL_URL,
+  hasWebGpuSupport,
   loadModelWithCache,
-  saveFileModelToCache,
   shouldUseOnnxUpscale,
   upscaleBitmapWithOnnx,
+  type ModelDownloadProgress,
   type OnnxUpscaleProgress,
   type StoredModelInfo,
 } from '../engine/onnxUpscaler.ts'
@@ -32,8 +34,7 @@ type ScaleMode = '1' | '2' | '4' | 'custom'
 type ZoomMode = 'fit' | '100' | '200'
 type AiMode = 'off' | 'fast' | 'ultra'
 
-const DEFAULT_SAMPLE_IMAGE =
-  'https://lh3.googleusercontent.com/aida/ALJJyrCnL4H1-yTBZPSNjneT_Mqp4SN_r0pESV_147vrMoUi21AY07dO4riLTUz6NKMkmn9Q3fjqmHJvHSF3hT8qdGTtjhnMrauVqduxfxXjgle97cQO4h6O9J_SnyD0yV1i83CBpWcoKJ-Q2nM5GXnlJLoyGnTEZZ_aNUW2BlLaSQ3JKTuqzXQC41Awj39qu7LgEt3bsYwfOXFLYtqhh_U2v7DgcuFXO6NDTAHbz0SwdQ4lUXFvUMH8pzMAlcYaYNGMBdvgLTg'
+const DEFAULT_SAMPLE_IMAGE = '/sample-alpine.jpg'
 
 const PHOTO_FORMATS = ['PNG', 'JPG', 'WebP'] as const
 const VIDEO_FORMATS = ['MP4', 'MOV'] as const
@@ -109,12 +110,13 @@ export default function HomePage() {
   const [vibrance, setVibrance] = useState<number>(DEFAULT_SLIDERS.vibrance)
 
   // AI mode & ONNX Ultra AI holati
-  const [aiMode, setAiMode] = useState<AiMode>('ultra')
+  const [webGpuAvailable, setWebGpuAvailable] = useState<boolean>(() => hasWebGpuSupport())
+  const [aiMode, setAiMode] = useState<AiMode>(() => (hasWebGpuSupport() ? 'ultra' : 'fast'))
   const [modelInfo, setModelInfo] = useState<StoredModelInfo | null>(null)
   const onnxModelBytesRef = useRef<Uint8Array | null>(null)
-  const [showModelModal, setShowModelModal] = useState(false)
-  const [modelUrlInput, setModelUrlInput] = useState('')
+  const modelLoadPromiseRef = useRef<Promise<Uint8Array | null> | null>(null)
   const [modelLoading, setModelLoading] = useState(false)
+  const [modelDownloadProgress, setModelDownloadProgress] = useState<ModelDownloadProgress | null>(null)
   const [modelError, setModelError] = useState<string | null>(null)
   const [onnxProgress, setOnnxProgress] = useState<OnnxUpscaleProgress | null>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
@@ -141,6 +143,14 @@ export default function HomePage() {
   // Engine init + default sample bitmap
   useEffect(() => {
     const engine = new ImageEnhanceEngine()
+    engine.setOnBackendChange((nextBackend) => {
+      if (cancelled) return
+      setBackend(nextBackend)
+      if (nextBackend !== 'webgpu') {
+        setWebGpuAvailable(false)
+        setAiMode((prev) => (prev === 'ultra' ? 'fast' : prev))
+      }
+    })
     engineRef.current = engine
     let cancelled = false
 
@@ -148,15 +158,21 @@ export default function HomePage() {
       const chosenBackend = await engine.init()
       if (cancelled) return
       setBackend(chosenBackend)
+      if (chosenBackend !== 'webgpu') {
+        setWebGpuAvailable(false)
+        setAiMode((prev) => (prev === 'ultra' ? 'fast' : prev))
+      } else {
+        setWebGpuAvailable(true)
+      }
 
       if (afterCanvasRef.current) {
         engine.attachPreviewCanvas(afterCanvasRef.current)
       }
 
-      // Default sample rasmni CORS bilan yuklash; bo'lmasa procedural alpine fallback
+      // Load bundled local sample image (no CORS); fall back to procedural canvas if missing
       let sampleBitmap: ImageBitmap
       try {
-        const res = await fetch(DEFAULT_SAMPLE_IMAGE, { mode: 'cors' })
+        const res = await fetch(DEFAULT_SAMPLE_IMAGE)
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const blob = await res.blob()
         sampleBitmap = await decodeImageFile(blob)
@@ -430,7 +446,7 @@ export default function HomePage() {
     const engine = engineRef.current
     if (!engine) return
     setExporting(true)
-    setExportStatus('Tayyorlanmoqda...')
+    setExportStatus('Preparing...')
     try {
       const result = await engine.exportImage(
         outWidth,
@@ -440,10 +456,10 @@ export default function HomePage() {
         setExportStatus,
       )
       downloadBlob(result.blob, result.width, result.height, imgFormat)
-      setExportStatus(`Saqlandi (${result.width}×${result.height})`)
+      setExportStatus(`Saved (${result.width}×${result.height})`)
       window.setTimeout(() => setExportStatus(null), 2600)
     } catch (err) {
-      setExportStatus(err instanceof Error ? err.message : 'Export xatosi')
+      setExportStatus(err instanceof Error ? err.message : 'Export failed')
       window.setTimeout(() => setExportStatus(null), 3200)
     } finally {
       setExporting(false)
@@ -459,7 +475,7 @@ export default function HomePage() {
     abortControllerRef.current = controller
     setExporting(true)
     setOnnxProgress(null)
-    setExportStatus('AI 4× upscale boshlanmoqda...')
+    setExportStatus('Starting AI 4× upscale...')
 
     let upscaledBitmap: ImageBitmap | null = null
     try {
@@ -482,13 +498,13 @@ export default function HomePage() {
       )
 
       downloadBlob(result.blob, result.width, result.height, imgFormat)
-      setExportStatus(`Saqlandi • AI ${upscaled.ep.toUpperCase()} (${result.width}×${result.height})`)
+      setExportStatus(`Saved • AI ${upscaled.ep.toUpperCase()} (${result.width}×${result.height})`)
       window.setTimeout(() => setExportStatus(null), 3200)
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setExportStatus('Bekor qilindi')
+        setExportStatus('Canceled')
       } else {
-        setExportStatus(err instanceof Error ? err.message : 'AI Export xatosi')
+        setExportStatus(err instanceof Error ? err.message : 'AI export failed')
       }
       window.setTimeout(() => setExportStatus(null), 3200)
     } finally {
@@ -502,7 +518,7 @@ export default function HomePage() {
   const runVideoExport = async () => {
     const file = videoFileRef.current
     if (!file) {
-      setExportStatus('Avval video fayl yuklang')
+      setExportStatus('Please upload a video file first')
       window.setTimeout(() => setExportStatus(null), 2600)
       return
     }
@@ -513,10 +529,10 @@ export default function HomePage() {
     setVideoProgress({
       percent: 0,
       etaSeconds: null,
-      status: 'Tayyorlanmoqda...',
+      status: 'Preparing...',
       backend: 'webgpu',
     })
-    setExportStatus('Video tayyorlanmoqda...')
+    setExportStatus('Preparing video...')
 
     try {
       const startNum = trimStart.trim() ? Number(trimStart) : null
@@ -548,13 +564,13 @@ export default function HomePage() {
       document.body.removeChild(a)
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 
-      setExportStatus(`Saqlandi (${result.width}×${result.height})`)
+      setExportStatus(`Saved (${result.width}×${result.height})`)
       window.setTimeout(() => setExportStatus(null), 3200)
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setExportStatus('Bekor qilindi')
+        setExportStatus('Canceled')
       } else {
-        setExportStatus(err instanceof Error ? err.message : 'Video export xatosi')
+        setExportStatus(err instanceof Error ? err.message : 'Video export failed')
       }
       window.setTimeout(() => setExportStatus(null), 3600)
     } finally {
@@ -563,6 +579,41 @@ export default function HomePage() {
       setExporting(false)
     }
   }
+
+  const ensureDefaultModelLoaded = useCallback(async (): Promise<Uint8Array | null> => {
+    if (onnxModelBytesRef.current) return onnxModelBytesRef.current
+    if (modelLoadPromiseRef.current) return modelLoadPromiseRef.current
+
+    setModelError(null)
+    setModelLoading(true)
+    setModelDownloadProgress({ percent: 0, loadedBytes: 0, totalBytes: 0 })
+
+    const promise = (async () => {
+      try {
+        const { bytes, info } = await loadModelWithCache(
+          DEFAULT_ONNX_MODEL_URL,
+          (msg) => setExportStatus(msg),
+          (p) => setModelDownloadProgress(p),
+        )
+        onnxModelBytesRef.current = bytes
+        setModelInfo(info)
+        setExportStatus(null)
+        return bytes
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        setModelError(message)
+        setExportStatus(null)
+        return null
+      } finally {
+        modelLoadPromiseRef.current = null
+        setModelLoading(false)
+        setModelDownloadProgress(null)
+      }
+    })()
+
+    modelLoadPromiseRef.current = promise
+    return promise
+  }, [])
 
   // Real Photo & Video Export — A8 qoidasi bilan
   const handleExport = async () => {
@@ -575,15 +626,21 @@ export default function HomePage() {
       format === 'JPG' || format === 'WebP' ? format : 'PNG'
 
     const useAi =
-      aiMode === 'ultra' && shouldUseOnnxUpscale(sourceWidth, sourceHeight, outWidth, outHeight)
+      webGpuAvailable &&
+      aiMode === 'ultra' &&
+      shouldUseOnnxUpscale(sourceWidth, sourceHeight, outWidth, outHeight)
 
     if (useAi) {
-      if (!onnxModelBytesRef.current) {
-        setModelError(null)
-        setShowModelModal(true)
-        return
+      let bytes = onnxModelBytesRef.current
+      if (!bytes) {
+        bytes = await ensureDefaultModelLoaded()
+        if (!bytes) {
+          setExportStatus('AI model failed to load')
+          window.setTimeout(() => setExportStatus(null), 3200)
+          return
+        }
       }
-      await runUltraAiExport(onnxModelBytesRef.current, imgFormat)
+      await runUltraAiExport(bytes, imgFormat)
       return
     }
 
@@ -594,34 +651,10 @@ export default function HomePage() {
     abortControllerRef.current?.abort()
   }
 
-  const handleModelFileSelect = async (file: File) => {
-    setModelError(null)
-    setModelLoading(true)
-    try {
-      const { bytes, info } = await saveFileModelToCache(file)
-      onnxModelBytesRef.current = bytes
-      setModelInfo(info)
-      setShowModelModal(false)
-    } catch (err) {
-      setModelError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setModelLoading(false)
-    }
-  }
-
-  const handleModelUrlLoad = async () => {
-    setModelError(null)
-    setModelLoading(true)
-    try {
-      const { bytes, info } = await loadModelWithCache(modelUrlInput, setExportStatus)
-      onnxModelBytesRef.current = bytes
-      setModelInfo(info)
-      setExportStatus(null)
-      setShowModelModal(false)
-    } catch (err) {
-      setModelError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setModelLoading(false)
+  const handleAiModeSelect = (mode: AiMode) => {
+    setAiMode(mode)
+    if (mode === 'ultra' && webGpuAvailable && !onnxModelBytesRef.current && !modelLoading) {
+      void ensureDefaultModelLoaded()
     }
   }
 
@@ -633,15 +666,15 @@ export default function HomePage() {
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden overflow-x-hidden flex flex-col bg-surface text-on-surface font-body">
       {/* 1. Minimal Top Bar */}
-      <header className="h-14 shrink-0 bg-surface-container border-b border-outline-variant px-6 flex items-center justify-between gap-4 z-20">
+      <header className="min-h-14 shrink-0 bg-surface-container border-b border-outline-variant px-3 py-2 sm:px-6 sm:py-0 sm:h-14 flex flex-wrap items-center justify-between gap-2 sm:gap-4 z-20">
         {/* Left: Minimal sparkle icon + "Media Studio" logo */}
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-[8px] bg-surface-container-high border border-outline-variant flex items-center justify-center text-electric-violet">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-[8px] bg-surface-container-high border border-outline-variant flex items-center justify-center text-electric-violet shrink-0">
             <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
               auto_awesome
             </span>
           </div>
-          <span className="font-headline text-[16px] leading-[22px] tracking-[-0.2px] font-semibold text-on-surface">
+          <span className="font-headline text-[15px] sm:text-[16px] leading-[22px] tracking-[-0.2px] font-semibold text-on-surface truncate">
             Media Studio
           </span>
         </div>
@@ -649,13 +682,13 @@ export default function HomePage() {
         {/* Center: Clean segmented toggle ("Photo" / "Video") */}
         <nav
           aria-label="Media type"
-          className="inline-flex items-center p-1 rounded-full bg-surface-container-high border border-outline-variant gap-1"
+          className="order-3 sm:order-2 w-full sm:w-auto flex sm:inline-flex items-center justify-center p-1 rounded-full bg-surface-container-high border border-outline-variant gap-1"
         >
           <button
             type="button"
             aria-pressed={mediaTab === 'photo'}
             onClick={() => handleTabChange('photo')}
-            className={`px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
+            className={`flex-1 sm:flex-none px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
               mediaTab === 'photo'
                 ? 'bg-surface-container-highest text-on-surface'
                 : 'text-on-surface-variant hover:text-on-surface'
@@ -667,7 +700,7 @@ export default function HomePage() {
             type="button"
             aria-pressed={mediaTab === 'video'}
             onClick={() => handleTabChange('video')}
-            className={`px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
+            className={`flex-1 sm:flex-none px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
               mediaTab === 'video'
                 ? 'bg-surface-container-highest text-on-surface'
                 : 'text-on-surface-variant hover:text-on-surface'
@@ -678,9 +711,9 @@ export default function HomePage() {
         </nav>
 
         {/* Right: Format dropdown pill + white "Export" primary button */}
-        <div className="flex items-center gap-2">
+        <div className="order-2 sm:order-3 flex items-center gap-2 shrink-0">
           {exportStatus && (
-            <span className="text-[12px] leading-[14px] font-medium text-success tabular-nums">
+            <span className="hidden md:inline text-[12px] leading-[14px] font-medium text-success tabular-nums truncate max-w-[180px]">
               {exportStatus}
             </span>
           )}
@@ -690,7 +723,7 @@ export default function HomePage() {
               aria-label="Export format"
               value={format}
               onChange={(e) => setFormat(e.target.value)}
-              className="appearance-none rounded-[12px] bg-surface-container-high border border-outline-variant hover:border-outline text-on-surface text-[12px] leading-[16px] font-medium pl-3 pr-7 py-2 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
+              className="studio-select appearance-none rounded-[12px] bg-surface-container-high border border-outline-variant hover:border-outline text-on-surface text-[12px] leading-[16px] font-medium pl-2.5 sm:pl-3 pr-7 py-2 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
             >
               {formatOptions.map((opt) => (
                 <option key={opt} value={opt}>
@@ -699,7 +732,7 @@ export default function HomePage() {
               ))}
             </select>
             <span
-              className="material-symbols-outlined text-[15px] text-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+              className="material-symbols-outlined text-[15px] text-on-surface-variant pointer-events-none absolute right-1.5 sm:right-2 top-1/2 -translate-y-1/2"
               aria-hidden="true"
             >
               expand_more
@@ -710,7 +743,7 @@ export default function HomePage() {
             type="button"
             disabled={exporting}
             onClick={() => void handleExport()}
-            className="inline-flex items-center justify-center gap-1 px-4 py-2 rounded-[12px] bg-primary text-on-primary text-[13px] leading-[18px] font-medium hover:opacity-90 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed transition-opacity duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
+            className="inline-flex items-center justify-center gap-1 px-3 sm:px-4 py-2 rounded-[12px] bg-primary text-on-primary text-[13px] leading-[18px] font-medium hover:opacity-90 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed transition-opacity duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
           >
             {exporting ? 'Exporting...' : 'Export'}
           </button>
@@ -828,7 +861,7 @@ export default function HomePage() {
           </div>
 
           {/* Floating Glassmorphic Bottom Pill Bar */}
-          <div className="mt-6 inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1 rounded-full bg-surface-container/80 backdrop-blur-md border border-outline-variant z-20">
+          <div className="mt-4 sm:mt-6 max-w-full inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 sm:py-1 rounded-2xl sm:rounded-full bg-surface-container/80 backdrop-blur-md border border-outline-variant z-20">
             <div role="group" aria-label="Canvas zoom" className="inline-flex items-center gap-1">
               {(
                 [
@@ -856,7 +889,7 @@ export default function HomePage() {
               })}
             </div>
 
-            <div className="w-px h-4 bg-outline-variant" aria-hidden="true" />
+            <div className="hidden sm:block w-px h-4 bg-outline-variant" aria-hidden="true" />
 
             <button
               type="button"
@@ -869,7 +902,7 @@ export default function HomePage() {
               <span>Reset</span>
             </button>
 
-            <div className="w-px h-4 bg-outline-variant" aria-hidden="true" />
+            <div className="hidden sm:block w-px h-4 bg-outline-variant" aria-hidden="true" />
 
             <div className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-surface-container-high border border-outline-variant">
               <span className="text-[12px] leading-[16px] font-medium text-on-surface tabular-nums">
@@ -880,7 +913,7 @@ export default function HomePage() {
         </main>
 
         {/* 3. Right Control Sidebar (3 of 10 cols) */}
-        <aside className="lg:overflow-y-auto bg-surface-container border-t lg:border-t-0 lg:border-l border-outline-variant p-6 flex flex-col gap-6">
+        <aside className="lg:overflow-y-auto bg-surface-container border-t lg:border-t-0 lg:border-l border-outline-variant p-4 pb-20 sm:p-6 sm:pb-20 flex flex-col gap-5 sm:gap-6">
           {/* Compact Upload / Replace File card */}
           <article className="rounded-[16px] bg-surface-container-high border border-outline-variant p-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
@@ -1073,7 +1106,7 @@ export default function HomePage() {
 
               <label className="flex flex-col gap-1">
                 <span className="text-[11px] text-on-surface-variant">
-                  Target Size (MB, ixtiyoriy)
+                  Target Size (MB, optional)
                 </span>
                 <input
                   type="number"
@@ -1164,14 +1197,18 @@ export default function HomePage() {
               <div
                 role="group"
                 aria-label="AI Enhance mode"
-                className="grid grid-cols-3 gap-1 p-1 rounded-[12px] bg-surface-container border border-outline-variant"
+                className={`grid ${webGpuAvailable ? 'grid-cols-3' : 'grid-cols-2'} gap-1 p-1 rounded-[12px] bg-surface-container border border-outline-variant`}
               >
-                {(
-                  [
-                    { id: 'off', label: 'Off' },
-                    { id: 'fast', label: 'Fast' },
-                    { id: 'ultra', label: 'Ultra AI' },
-                  ] as const
+                {(webGpuAvailable
+                  ? ([
+                      { id: 'off', label: 'Off' },
+                      { id: 'fast', label: 'Fast' },
+                      { id: 'ultra', label: 'Ultra AI' },
+                    ] as const)
+                  : ([
+                      { id: 'off', label: 'Off' },
+                      { id: 'fast', label: 'Fast' },
+                    ] as const)
                 ).map((mode) => {
                   const active = aiMode === mode.id
                   return (
@@ -1179,7 +1216,7 @@ export default function HomePage() {
                       key={mode.id}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setAiMode(mode.id)}
+                      onClick={() => handleAiModeSelect(mode.id)}
                       className={`py-1 rounded-[8px] text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
                         active
                           ? 'bg-electric-violet-muted border border-electric-violet text-on-surface'
@@ -1191,6 +1228,47 @@ export default function HomePage() {
                   )
                 })}
               </div>
+
+              {!webGpuAvailable && (
+                <div className="rounded-[12px] border border-outline-variant bg-surface-container p-2.5 text-[11px] leading-[16px] text-on-surface-variant">
+                  WebGPU is not supported on this device — Ultra AI is unavailable. Fast mode will be used.
+                </div>
+              )}
+
+              {webGpuAvailable && modelLoading && modelDownloadProgress && (
+                <div className="space-y-1.5 rounded-[12px] bg-surface-container border border-outline-variant p-2.5">
+                  <div className="flex items-center justify-between text-[11px] text-on-surface-variant tabular-nums">
+                    <span>Downloading AI model...</span>
+                    <span>
+                      {modelDownloadProgress.percent > 0
+                        ? `${modelDownloadProgress.percent}%`
+                        : `${(modelDownloadProgress.loadedBytes / (1024 * 1024)).toFixed(1)} MB`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-container-highest">
+                    <div
+                      className="h-full bg-electric-violet transition-all duration-150"
+                      style={{
+                        width: `${modelDownloadProgress.percent > 0 ? modelDownloadProgress.percent : 25}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {webGpuAvailable && modelError && !modelLoading && (
+                <div className="flex items-center justify-between gap-2 rounded-[12px] border border-outline-variant bg-surface-container p-2.5 text-[11px] text-on-surface-variant">
+                  <span className="truncate">Model error: {modelError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void ensureDefaultModelLoaded()}
+                    className="shrink-0 text-on-electric-violet-muted hover:underline"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
               {onnxProgress && (
                 <div className="space-y-2 rounded-[12px] bg-surface-container border border-outline-variant p-2.5">
                   <div className="flex items-center justify-between text-[11px] text-on-surface-variant tabular-nums">
@@ -1221,125 +1299,19 @@ export default function HomePage() {
                 </div>
               )}
 
-              {aiMode === 'ultra' && !onnxProgress && (
+              {webGpuAvailable && aiMode === 'ultra' && !onnxProgress && !modelLoading && !modelError && (
                 <div className="flex items-center justify-between gap-2 text-[11px] text-on-surface-variant">
                   <span className="truncate">
                     {modelInfo
-                      ? `Model: ${modelInfo.name} (${(modelInfo.sizeBytes / (1024 * 1024)).toFixed(1)} MB)`
-                      : 'ONNX model tanlanmagan'}
+                      ? `Ready: ${modelInfo.name} (${(modelInfo.sizeBytes / (1024 * 1024)).toFixed(1)} MB • cached)`
+                      : 'realesr-general-x4v3 downloads automatically'}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModelError(null)
-                      setShowModelModal(true)
-                    }}
-                    className="shrink-0 text-on-electric-violet-muted hover:underline"
-                  >
-                    {modelInfo ? 'Change' : 'Select'}
-                  </button>
                 </div>
               )}
             </section>
           </div>
         </aside>
       </div>
-
-      {/* ONNX Model Modal (Ultra AI uchun) */}
-      {showModelModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md rounded-[16px] border border-outline-variant bg-surface-container p-5 space-y-4 shadow-2xl">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-[15px] font-semibold text-on-surface">
-                  Ultra AI ONNX Model
-                </h2>
-                <p className="mt-1 text-[12px] text-on-surface-variant">
-                  4× tile upscale uchun `.onnx` fayl yuklang yoki URL kiriting. Model brauzer Cache API da saqlanadi.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowModelModal(false)}
-                className="text-on-surface-variant hover:text-on-surface"
-                aria-label="Close"
-              >
-                <span className="material-symbols-outlined text-[20px]">close</span>
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <label className="block space-y-1.5">
-                <span className="text-[12px] font-medium text-on-surface-variant">
-                  Lokal .onnx fayl
-                </span>
-                <input
-                  type="file"
-                  accept=".onnx"
-                  disabled={modelLoading}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0]
-                    if (f) void handleModelFileSelect(f)
-                  }}
-                  className="block w-full rounded-[12px] border border-outline-variant bg-surface-container-high px-3 py-2 text-[12px] text-on-surface file:mr-3 file:rounded-[8px] file:border-0 file:bg-surface-container-highest file:px-2.5 file:py-1 file:text-[12px] file:font-medium file:text-on-surface"
-                />
-              </label>
-
-              <div className="space-y-1.5">
-                <span className="text-[12px] font-medium text-on-surface-variant">
-                  Yoki model URL
-                </span>
-                <div className="flex gap-2">
-                  <input
-                    type="url"
-                    value={modelUrlInput}
-                    onChange={(e) => setModelUrlInput(e.target.value)}
-                    placeholder="https://.../realesr-animevideov3.onnx"
-                    className="flex-1 rounded-[12px] border border-outline-variant bg-surface-container-high px-3 py-1.5 font-mono text-[12px] text-on-surface outline-none focus:border-electric-violet"
-                  />
-                  <button
-                    type="button"
-                    disabled={modelLoading || !modelUrlInput.trim()}
-                    onClick={() => void handleModelUrlLoad()}
-                    className="rounded-[12px] bg-electric-violet px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
-                  >
-                    {modelLoading ? '...' : 'Load'}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {modelError && (
-              <div className="rounded-[10px] border border-red-900/60 bg-red-950/40 px-3 py-2 text-[12px] text-red-300">
-                {modelError}
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowModelModal(false)}
-                className="rounded-[10px] border border-outline-variant px-3 py-1.5 text-[12px] font-medium text-on-surface-variant hover:text-on-surface"
-              >
-                Bekor qilish
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowModelModal(false)
-                  setAiMode('fast')
-                  const imgFormat: ImageExportFormat =
-                    format === 'JPG' || format === 'WebP' ? format : 'PNG'
-                  void runDirectGpuExport(imgFormat)
-                }}
-                className="rounded-[10px] bg-primary px-3.5 py-1.5 text-[12px] font-medium text-on-primary hover:opacity-90"
-              >
-                Fast GPU’da davom etish
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

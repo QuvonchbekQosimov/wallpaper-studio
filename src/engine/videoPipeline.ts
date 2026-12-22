@@ -299,7 +299,7 @@ export async function exportVideoWithPipeline(
 ): Promise<VideoExportResult> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined') {
     throw new Error(
-      'Bu brauzerda WebCodecs (VideoEncoder/VideoDecoder) qo‘llab-quvvatlanmaydi. Chrome yoki Edge ishlating.',
+      'WebCodecs (VideoEncoder/VideoDecoder) is not supported in this browser. Please use Chrome or Edge.',
     )
   }
 
@@ -344,12 +344,12 @@ export async function exportVideoWithPipeline(
 
   try {
     if (signal?.aborted) {
-      throw new DOMException('Video eksport bekor qilindi', 'AbortError')
+      throw new DOMException('Video export canceled', 'AbortError')
     }
 
     const videoTrack = await input.getPrimaryVideoTrack()
     if (!videoTrack) {
-      throw new Error('Videoda asosiy video trek topilmadi')
+      throw new Error('No primary video track found in file')
     }
     const audioTrack = await input.getPrimaryAudioTrack()
     const totalDuration = await input.computeDuration().catch(() => 0)
@@ -408,7 +408,7 @@ export async function exportVideoWithPipeline(
       const reasons = conversion.discardedTracks
         .map((t) => `${t.track.type}: ${t.reason}`)
         .join(', ')
-      throw new Error(`Video konversiya yaroqsiz: ${reasons || 'noma’lum sabab'}`)
+      throw new Error(`Video conversion invalid: ${reasons || 'unknown reason'}`)
     }
 
     const startTimeMs = performance.now()
@@ -431,7 +431,7 @@ export async function exportVideoWithPipeline(
     onProgress?.({
       percent: 0,
       etaSeconds: null,
-      status: 'Video konvertatsiya boshlandi...',
+      status: 'Starting video conversion...',
       backend: activeRenderer.backend,
     })
 
@@ -439,7 +439,7 @@ export async function exportVideoWithPipeline(
 
     const buffer = target.buffer
     if (!buffer) {
-      throw new Error('MP4 chiqish buferi bo‘sh')
+      throw new Error('MP4 output buffer is empty')
     }
 
     return {
@@ -452,7 +452,7 @@ export async function exportVideoWithPipeline(
     }
   } catch (err) {
     if (err instanceof ConversionCanceledError || signal?.aborted) {
-      throw new DOMException('Video eksport bekor qilindi', 'AbortError')
+      throw new DOMException('Video export canceled', 'AbortError')
     }
     throw err
   } finally {

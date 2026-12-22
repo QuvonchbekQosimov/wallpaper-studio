@@ -97,3 +97,14 @@ input[type="range"].studio-slider::-moz-range-thumb {
   cursor: pointer;
 }
 
+select.studio-select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-image: none;
+}
+
+select.studio-select::-ms-expand {
+  display: none;
+}
+

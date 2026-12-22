@@ -76,6 +76,8 @@ interface GpuDeviceLike {
   }
   createBindGroup: (descriptor: unknown) => unknown
   createCommandEncoder: () => GpuCommandEncoderLike
+  pushErrorScope: (filter: 'validation' | 'out-of-memory' | 'internal') => void
+  popErrorScope: () => Promise<{ message?: string } | null>
   destroy: () => void
 }
 
@@ -337,6 +339,7 @@ export class ImageEnhanceEngine {
   private backend: 'webgpu' | 'canvas2d' = 'canvas2d'
   private device: GpuDeviceLike | null = null
   private pipeline: { getBindGroupLayout: (i: number) => unknown } | null = null
+  private exportPipeline: { getBindGroupLayout: (i: number) => unknown } | null = null
   private sampler: unknown = null
   private uniformBuffer: GpuBufferLike | null = null
   private canvasFormat = 'rgba8unorm'
@@ -353,6 +356,31 @@ export class ImageEnhanceEngine {
   private maxDim = 4096
   private disposed = false
   private reinitializing = false
+  private onBackendChange?: (backend: 'webgpu' | 'canvas2d') => void
+
+  setOnBackendChange(cb: (backend: 'webgpu' | 'canvas2d') => void): void {
+    this.onBackendChange = cb
+  }
+
+  private fallbackToCanvas2D(reason: unknown): void {
+    console.error('WebGPU error, falling back to Canvas 2D:', reason)
+    if (this.backend !== 'canvas2d') {
+      this.backend = 'canvas2d'
+      this.previewContext = null
+      this.onBackendChange?.('canvas2d')
+    }
+    if (this.previewCanvas && this.proxyBitmap) {
+      const ctx = this.previewCanvas.getContext('2d')
+      if (ctx) {
+        this.drawCanvas2D(ctx, this.proxyBitmap, this.proxyWidth, this.proxyHeight, {
+          clarity: 0,
+          sharpness: 0,
+          contrast: 0,
+          vibrance: 0,
+        })
+      }
+    }
+  }
 
   getBackend(): 'webgpu' | 'canvas2d' {
     return this.backend
@@ -388,8 +416,12 @@ export class ImageEnhanceEngine {
 
       this.device = device
       this.maxDim = device.limits?.maxTextureDimension2D ?? 8192
-      this.canvasFormat = 'rgba8unorm'
+      this.canvasFormat =
+        typeof nav.gpu.getPreferredCanvasFormat === 'function'
+          ? nav.gpu.getPreferredCanvasFormat()
+          : 'rgba8unorm'
 
+      device.pushErrorScope('validation')
       const shaderModule = device.createShaderModule({ code: ENHANCE_WGSL })
       this.pipeline = device.createRenderPipeline({
         layout: 'auto',
@@ -401,6 +433,20 @@ export class ImageEnhanceEngine {
         },
         primitive: { topology: 'triangle-list' },
       })
+
+      this.exportPipeline =
+        this.canvasFormat === 'rgba8unorm'
+          ? this.pipeline
+          : device.createRenderPipeline({
+              layout: 'auto',
+              vertex: { module: shaderModule, entryPoint: 'vs_main' },
+              fragment: {
+                module: shaderModule,
+                entryPoint: 'fs_main',
+                targets: [{ format: 'rgba8unorm' }],
+              },
+              primitive: { topology: 'triangle-list' },
+            })
 
       this.sampler = device.createSampler({
         magFilter: 'linear',
@@ -415,7 +461,20 @@ export class ImageEnhanceEngine {
         usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
       })
 
+      const initError = await device.popErrorScope()
+      if (initError) {
+        console.error('WebGPU init validation error:', initError.message || initError)
+        device.destroy()
+        this.device = null
+        this.pipeline = null
+        this.exportPipeline = null
+        this.backend = 'canvas2d'
+        this.onBackendChange?.('canvas2d')
+        return this.backend
+      }
+
       this.backend = 'webgpu'
+      this.onBackendChange?.('webgpu')
 
       // device.lost ni ushlab qayta tiklash
       void device.lost.then((info) => {
@@ -446,6 +505,7 @@ export class ImageEnhanceEngine {
     this.sourceBindGroup = null
     this.uniformBuffer = null
     this.pipeline = null
+    this.exportPipeline = null
     this.sampler = null
     this.previewContext = null
     this.device = null
@@ -464,17 +524,29 @@ export class ImageEnhanceEngine {
       return
     }
     if (this.backend === 'webgpu' && this.device) {
-      const ctx = canvas.getContext('webgpu') as unknown as GpuCanvasContextLike | null
-      if (ctx) {
-        ctx.configure({
-          device: this.device,
-          format: this.canvasFormat,
-          alphaMode: 'opaque',
-        })
-        this.previewContext = ctx
-      } else {
-        this.backend = 'canvas2d'
-        this.previewContext = null
+      try {
+        this.device.pushErrorScope('validation')
+        const ctx = canvas.getContext('webgpu') as unknown as GpuCanvasContextLike | null
+        if (ctx) {
+          ctx.configure({
+            device: this.device,
+            format: this.canvasFormat,
+            alphaMode: 'opaque',
+          })
+          this.previewContext = ctx
+          void this.device.popErrorScope().then((err) => {
+            if (err && !this.disposed) {
+              this.fallbackToCanvas2D(err.message || err)
+            }
+          })
+        } else {
+          void this.device.popErrorScope()
+          this.backend = 'canvas2d'
+          this.previewContext = null
+          this.onBackendChange?.('canvas2d')
+        }
+      } catch (err) {
+        this.fallbackToCanvas2D(err)
       }
     }
   }
@@ -533,29 +605,40 @@ export class ImageEnhanceEngine {
 
   private uploadProxyTexture(bitmap: ImageBitmap): void {
     if (!this.device || !this.pipeline || !this.sampler || !this.uniformBuffer) return
-    this.sourceTex?.destroy()
+    try {
+      this.device.pushErrorScope('validation')
+      this.sourceTex?.destroy()
 
-    const tex = this.device.createTexture({
-      size: { width: bitmap.width, height: bitmap.height, depthOrArrayLayers: 1 },
-      format: 'rgba8unorm',
-      usage: GPU_USAGE_TEXTURE_BINDING | GPU_USAGE_COPY_DST | GPU_USAGE_RENDER_ATTACHMENT,
-    })
+      const tex = this.device.createTexture({
+        size: { width: bitmap.width, height: bitmap.height, depthOrArrayLayers: 1 },
+        format: 'rgba8unorm',
+        usage: GPU_USAGE_TEXTURE_BINDING | GPU_USAGE_COPY_DST | GPU_USAGE_RENDER_ATTACHMENT,
+      })
 
-    this.device.queue.copyExternalImageToTexture(
-      { source: bitmap, flipY: false },
-      { texture: tex },
-      { width: bitmap.width, height: bitmap.height },
-    )
+      this.device.queue.copyExternalImageToTexture(
+        { source: bitmap, flipY: false },
+        { texture: tex },
+        { width: bitmap.width, height: bitmap.height },
+      )
 
-    this.sourceTex = tex
-    this.sourceBindGroup = this.device.createBindGroup({
-      layout: this.pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: this.sampler },
-        { binding: 1, resource: tex.createView() },
-        { binding: 2, resource: { buffer: this.uniformBuffer } },
-      ],
-    })
+      this.sourceTex = tex
+      this.sourceBindGroup = this.device.createBindGroup({
+        layout: this.pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: this.sampler },
+          { binding: 1, resource: tex.createView() },
+          { binding: 2, resource: { buffer: this.uniformBuffer } },
+        ],
+      })
+
+      void this.device.popErrorScope().then((err) => {
+        if (err && !this.disposed) {
+          this.fallbackToCanvas2D(err.message || err)
+        }
+      })
+    } catch (err) {
+      this.fallbackToCanvas2D(err)
+    }
   }
 
   private writeUniforms(
@@ -596,30 +679,49 @@ export class ImageEnhanceEngine {
       this.pipeline &&
       this.sourceBindGroup
     ) {
-      this.writeUniforms(
-        params,
-        this.proxyWidth,
-        this.proxyHeight,
-        this.proxyWidth,
-        this.proxyHeight,
-      )
-      const encoder = this.device.createCommandEncoder()
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: this.previewContext.getCurrentTexture().createView(),
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-      })
-      pass.setPipeline(this.pipeline)
-      pass.setBindGroup(0, this.sourceBindGroup)
-      pass.draw(3)
-      pass.end()
-      this.device.queue.submit([encoder.finish()])
-      return
+      try {
+        this.device.pushErrorScope('validation')
+        this.writeUniforms(
+          params,
+          this.proxyWidth,
+          this.proxyHeight,
+          this.proxyWidth,
+          this.proxyHeight,
+        )
+        const encoder = this.device.createCommandEncoder()
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: this.previewContext.getCurrentTexture().createView(),
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+              loadOp: 'clear',
+              storeOp: 'store',
+            },
+          ],
+        })
+        pass.setPipeline(this.pipeline)
+        pass.setBindGroup(0, this.sourceBindGroup)
+        pass.draw(3)
+        pass.end()
+        this.device.queue.submit([encoder.finish()])
+        void this.device.popErrorScope().then((err) => {
+          if (err && !this.disposed) {
+            console.error('WebGPU preview validation error:', err.message || err)
+            this.backend = 'canvas2d'
+            this.previewContext = null
+            this.onBackendChange?.('canvas2d')
+            if (this.previewCanvas && this.proxyBitmap) {
+              const ctx = this.previewCanvas.getContext('2d')
+              if (ctx) {
+                this.drawCanvas2D(ctx, this.proxyBitmap, this.proxyWidth, this.proxyHeight, params)
+              }
+            }
+          }
+        })
+        return
+      } catch (err) {
+        this.fallbackToCanvas2D(err)
+      }
     }
 
     // Canvas 2D fallback
@@ -659,7 +761,7 @@ export class ImageEnhanceEngine {
     onProgress?: (label: string) => void,
   ): Promise<ExportResult> {
     if (!this.sourceBitmap) {
-      throw new Error('Eksport uchun rasm yuklanmagan')
+      throw new Error('No image loaded for export')
     }
     return this.exportFromBitmap(this.sourceBitmap, requestedW, requestedH, params, format, onProgress)
   }
@@ -681,10 +783,11 @@ export class ImageEnhanceEngine {
     const mime = mimeFromFormat(format)
     const quality = format === 'PNG' ? undefined : 0.94
 
+    const exportPipe = this.exportPipeline ?? this.pipeline
     if (
       this.backend === 'webgpu' &&
       this.device &&
-      this.pipeline &&
+      exportPipe &&
       this.sampler &&
       this.uniformBuffer
     ) {
@@ -733,7 +836,7 @@ export class ImageEnhanceEngine {
         )
 
         const bindGroup = this.device.createBindGroup({
-          layout: this.pipeline.getBindGroupLayout(0),
+          layout: exportPipe.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: this.sampler },
             { binding: 1, resource: srcTex.createView() },
@@ -754,7 +857,7 @@ export class ImageEnhanceEngine {
             },
           ],
         })
-        pass.setPipeline(this.pipeline)
+        pass.setPipeline(exportPipe)
         pass.setBindGroup(0, bindGroup)
         pass.draw(3)
         pass.end()
@@ -768,7 +871,7 @@ export class ImageEnhanceEngine {
         this.device.queue.submit([encoder.finish()])
         await readBuffer.mapAsync(GPU_MAP_MODE_READ)
 
-        onProgress?.(`Fayl kodlanmoqda (${format})...`)
+        onProgress?.(`Encoding (${format})...`)
         const mapped = new Uint8Array(readBuffer.getMappedRange())
         const rgba = new Uint8ClampedArray(outW * outH * 4)
         for (let y = 0; y < outH; y++) {
@@ -786,7 +889,7 @@ export class ImageEnhanceEngine {
 
         const blob = await new Promise<Blob>((resolve, reject) => {
           outCanvas.toBlob(
-            (b) => (b ? resolve(b) : reject(new Error('toBlob bo‘sh qaytdi'))),
+            (b) => (b ? resolve(b) : reject(new Error('Failed to encode image'))),
             mime,
             quality,
           )
@@ -811,7 +914,7 @@ export class ImageEnhanceEngine {
 
     const blob = await new Promise<Blob>((resolve, reject) => {
       outCanvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('toBlob bo‘sh qaytdi'))),
+        (b) => (b ? resolve(b) : reject(new Error('Failed to encode image'))),
         mime,
         quality,
       )
@@ -833,6 +936,7 @@ export class ImageEnhanceEngine {
     this.sourceBindGroup = null
     this.uniformBuffer = null
     this.pipeline = null
+    this.exportPipeline = null
     this.sampler = null
     this.previewContext = null
     this.device = null
