@@ -1,0 +1,99 @@
+﻿@import "tailwindcss";
+
+@theme {
+  --color-electric-violet: #7C5CFF;
+  --color-on-electric-violet: #0C0C0C;
+  --color-electric-violet-muted: #1C1736;
+  --color-on-electric-violet-muted: #CABEFF;
+  --color-primary: #FFFFFF;
+  --color-on-primary: #000000;
+  --color-surface: #000000;
+  --color-on-surface: #F5F5F7;
+  --color-surface-container-low: #08080A;
+  --color-surface-container: #0D0D10;
+  --color-surface-container-high: #141419;
+  --color-surface-container-highest: #1C1C24;
+  --color-on-surface-variant: #9494A3;
+  --color-outline: #2E2E38;
+  --color-outline-variant: #1F1F26;
+  --color-success: #34D399;
+  --color-on-success: #000000;
+
+  --font-display: "Inter", sans-serif;
+  --font-headline: "Inter", sans-serif;
+  --font-title: "Inter", sans-serif;
+  --font-body: "Inter", sans-serif;
+  --font-label: "Inter", sans-serif;
+
+  --spacing-xs: 4px;
+  --spacing-sm: 8px;
+  --spacing-md: 12px;
+  --spacing-lg: 16px;
+  --spacing-xl: 20px;
+  --spacing-2xl: 24px;
+  --spacing-3xl: 32px;
+
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --text-label-sm: 12px;
+  --text-label-md: 12px;
+  --text-label-lg: 13px;
+  --text-body-sm: 12px;
+  --text-body-md: 13px;
+  --text-headline-sm: 16px;
+
+  --ease-state-change: ease-out;
+  --ease-panel-transition: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.material-symbols-outlined,
+.material-symbols-rounded,
+.material-symbols-sharp,
+.material-icons {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  outline: none;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #FFFFFF;
+  border: 2px solid #7C5CFF;
+  cursor: pointer;
+  transition: transform 150ms ease-out;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #FFFFFF;
+  border: 2px solid #7C5CFF;
+  cursor: pointer;
+}
+
