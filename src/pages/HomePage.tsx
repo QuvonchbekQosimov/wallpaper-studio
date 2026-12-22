@@ -74,10 +74,12 @@ export default function HomePage() {
   const [mediaUrl, setMediaUrl] = useState<string>(DEFAULT_SAMPLE_IMAGE)
   const [mediaKind, setMediaKind] = useState<'image' | 'video'>('image')
   const [fileName, setFileName] = useState<string>('alpine_twilight.jpg')
-  const [sourceWidth, setSourceWidth] = useState<number>(1920)
-  const [sourceHeight, setSourceHeight] = useState<number>(1080)
+  const [sourceWidth, setSourceWidth] = useState<number>(1344)
+  const [sourceHeight, setSourceHeight] = useState<number>(756)
   const [hasCustomFile, setHasCustomFile] = useState(false)
   const [isDragOver, setIsDragOver] = useState(false)
+  const [fileError, setFileError] = useState<string | null>(null)
+  const [maxOutputDim, setMaxOutputDim] = useState<number>(8192)
   const objectUrlRef = useRef<string | null>(null)
 
   // WebGPU engine + rAF scheduling
@@ -100,8 +102,8 @@ export default function HomePage() {
 
   // Scale
   const [scaleMode, setScaleMode] = useState<ScaleMode>('2')
-  const [customW, setCustomW] = useState<number>(3840)
-  const [customH, setCustomH] = useState<number>(2160)
+  const [customW, setCustomW] = useState<number>(2688)
+  const [customH, setCustomH] = useState<number>(1512)
 
   // Sliders
   const [clarity, setClarity] = useState<number>(DEFAULT_SLIDERS.clarity)
@@ -171,6 +173,7 @@ export default function HomePage() {
         setAiMode((prev) => (prev === 'ultra' ? 'fast' : prev))
       } else {
         setWebGpuAvailable(true)
+        setMaxOutputDim(Math.min(8192, engine.getMaxDimension()))
       }
 
       if (afterCanvasRef.current) {
@@ -240,15 +243,49 @@ export default function HomePage() {
     }
   }, [clarity, sharpness, contrast, vibrance, mediaKind, scheduleRender])
 
-  // Chiqish o'lchami
+  // Output dimension validation (64..maxOutputDim)
+  const customWInvalid =
+    scaleMode === 'custom' &&
+    (!Number.isFinite(customW) || customW < 64 || customW > maxOutputDim)
+  const customHInvalid =
+    scaleMode === 'custom' &&
+    (!Number.isFinite(customH) || customH < 64 || customH > maxOutputDim)
+  const customDimsError =
+    customWInvalid || customHInvalid
+      ? `Width and height must be between 64 and ${maxOutputDim} px.`
+      : null
+
   const outWidth =
     scaleMode === 'custom'
-      ? Math.max(64, Number(customW) || sourceWidth)
-      : sourceWidth * Number(scaleMode)
+      ? Math.min(maxOutputDim, Math.max(64, Number.isFinite(customW) ? Math.round(customW) : sourceWidth))
+      : Math.min(maxOutputDim, sourceWidth * Number(scaleMode))
   const outHeight =
     scaleMode === 'custom'
-      ? Math.max(64, Number(customH) || sourceHeight)
-      : sourceHeight * Number(scaleMode)
+      ? Math.min(maxOutputDim, Math.max(64, Number.isFinite(customH) ? Math.round(customH) : sourceHeight))
+      : Math.min(maxOutputDim, sourceHeight * Number(scaleMode))
+
+  // Video option validation
+  const trimStartNum = trimStart.trim() === '' ? null : Number(trimStart)
+  const trimEndNum = trimEnd.trim() === '' ? null : Number(trimEnd)
+  const trimError =
+    mediaTab === 'video'
+      ? (trimStartNum !== null && (!Number.isFinite(trimStartNum) || trimStartNum < 0)) ||
+        (trimEndNum !== null && (!Number.isFinite(trimEndNum) || trimEndNum < 0))
+        ? 'Trim times must be 0 or greater.'
+        : trimStartNum !== null && trimEndNum !== null && trimStartNum >= trimEndNum
+          ? 'Trim Start must be less than Trim End.'
+          : null
+      : null
+
+  const targetSizeNum = targetSizeMB.trim() === '' ? null : Number(targetSizeMB)
+  const targetSizeError =
+    mediaTab === 'video' &&
+    targetSizeNum !== null &&
+    (!Number.isFinite(targetSizeNum) || targetSizeNum <= 0)
+      ? 'Target size must be greater than 0 MB.'
+      : null
+
+  const hasValidationError = Boolean(customDimsError || trimError || targetSizeError)
 
   // Video uchun hozircha CSS filter (keyingi bosqichda WebGPU ulanadi)
   const videoAfterFilter = `brightness(${(1.0 - contrast * 0.001).toFixed(2)}) contrast(${(
@@ -279,7 +316,12 @@ export default function HomePage() {
     async (file: File) => {
       const isVideo = file.type.startsWith('video/')
       const isImage = file.type.startsWith('image/')
-      if (!isVideo && !isImage) return
+      if (!isVideo && !isImage) {
+        setFileError(`Unsupported file "${file.name}". Please choose an image or video file.`)
+        window.setTimeout(() => setFileError(null), 4500)
+        return
+      }
+      setFileError(null)
 
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current)
@@ -313,6 +355,8 @@ export default function HomePage() {
           }
         } catch (err) {
           console.error('Image decode failed:', err)
+          setFileError(`Could not open "${file.name}". The file may be corrupted or unsupported.`)
+          window.setTimeout(() => setFileError(null), 4500)
         }
       } else {
         videoFileRef.current = file
@@ -386,9 +430,23 @@ export default function HomePage() {
   }, [updateSplitFromClientX])
 
   const handleDividerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
     draggingSplitRef.current = true
     e.currentTarget.setPointerCapture(e.pointerId)
     updateSplitFromClientX(e.clientX)
+  }
+
+  const handleDividerPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingSplitRef.current) return
+    e.preventDefault()
+    updateSplitFromClientX(e.clientX)
+  }
+
+  const handleDividerPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    draggingSplitRef.current = false
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
   }
 
   const handleDividerKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -429,12 +487,19 @@ export default function HomePage() {
     if (file) void loadMediaFile(file)
   }
 
-  // Reset
+  // Reset all settings
   const handleReset = () => {
     setClarity(DEFAULT_SLIDERS.clarity)
     setSharpness(DEFAULT_SLIDERS.sharpness)
     setContrast(DEFAULT_SLIDERS.contrast)
     setVibrance(DEFAULT_SLIDERS.vibrance)
+    setScaleMode('2')
+    setCustomW(sourceWidth * 2)
+    setCustomH(sourceHeight * 2)
+    setTrimStart('')
+    setTrimEnd('')
+    setTargetSizeMB('')
+    setMuteAudio(false)
     setSplitPct(50)
     setZoomMode('fit')
   }
@@ -623,9 +688,9 @@ export default function HomePage() {
     return promise
   }, [])
 
-  // Real Photo & Video Export — A8 qoidasi bilan
+  // Real Photo & Video Export
   const handleExport = async () => {
-    if (exporting) return
+    if (exporting || hasValidationError) return
     if (mediaTab === 'video' || mediaKind === 'video') {
       await runVideoExport()
       return
@@ -666,8 +731,12 @@ export default function HomePage() {
     }
   }
 
-  const zoomClass =
-    zoomMode === '100' ? 'scale-110' : zoomMode === '200' ? 'scale-125' : 'scale-100'
+  const zoomWidth =
+    zoomMode === '200'
+      ? `calc(min(100%, calc(min(68vh, 640px) * ${sourceWidth / sourceHeight})) * 2)`
+      : zoomMode === '100'
+        ? `calc(min(100%, calc(min(68vh, 640px) * ${sourceWidth / sourceHeight})) * 1.4)`
+        : `min(100%, calc(min(68vh, 640px) * ${sourceWidth / sourceHeight}))`
 
   const formatOptions = mediaTab === 'video' ? VIDEO_FORMATS : PHOTO_FORMATS
 
@@ -694,9 +763,10 @@ export default function HomePage() {
         >
           <button
             type="button"
+            disabled={exporting}
             aria-pressed={mediaTab === 'photo'}
             onClick={() => handleTabChange('photo')}
-            className={`flex-1 sm:flex-none px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
+            className={`flex-1 sm:flex-none px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
               mediaTab === 'photo'
                 ? 'bg-surface-container-highest text-on-surface'
                 : 'text-on-surface-variant hover:text-on-surface'
@@ -706,9 +776,10 @@ export default function HomePage() {
           </button>
           <button
             type="button"
+            disabled={exporting}
             aria-pressed={mediaTab === 'video'}
             onClick={() => handleTabChange('video')}
-            className={`flex-1 sm:flex-none px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
+            className={`flex-1 sm:flex-none px-4 py-1 rounded-full text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
               mediaTab === 'video'
                 ? 'bg-surface-container-highest text-on-surface'
                 : 'text-on-surface-variant hover:text-on-surface'
@@ -729,9 +800,10 @@ export default function HomePage() {
           <div className="relative">
             <select
               aria-label="Export format"
+              disabled={exporting}
               value={format}
               onChange={(e) => setFormat(e.target.value)}
-              className="rounded-[12px] bg-surface-container-high border border-outline-variant hover:border-outline text-on-surface text-[12px] leading-[16px] font-medium pl-3 pr-2 py-2 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
+              className="rounded-[12px] bg-surface-container-high border border-outline-variant hover:border-outline text-on-surface text-[12px] leading-[16px] font-medium pl-3 pr-2 py-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
             >
               {formatOptions.map((opt) => (
                 <option key={opt} value={opt}>
@@ -743,7 +815,7 @@ export default function HomePage() {
 
           <button
             type="button"
-            disabled={exporting}
+            disabled={exporting || hasValidationError}
             onClick={() => void handleExport()}
             className="inline-flex items-center justify-center gap-1 px-3 sm:px-4 py-2 rounded-[12px] bg-primary text-on-primary text-[13px] leading-[18px] font-medium hover:opacity-90 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed transition-opacity duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
           >
@@ -776,88 +848,112 @@ export default function HomePage() {
             </div>
           )}
 
-          {/* Adaptive Preview Stage (max-h-[72vh] so vertical media fits) */}
-          <div className="w-full flex items-center justify-center overflow-hidden">
+          {/* File error toast/banner */}
+          {fileError && (
             <div
-              ref={stageRef}
-              style={{
-                aspectRatio: `${sourceWidth} / ${sourceHeight}`,
-                width: `min(100%, calc(min(68vh, 640px) * ${sourceWidth / sourceHeight}))`,
-                height: 'auto',
-              }}
-              className={`relative rounded-[16px] overflow-hidden border border-outline-variant bg-surface-container-low select-none transition-transform duration-200 ${zoomClass}`}
+              role="alert"
+              className="mb-3 w-full max-w-xl flex items-center justify-between gap-3 rounded-[12px] border border-red-900/70 bg-red-950/60 px-3.5 py-2 text-[12px] text-red-200 z-30"
             >
-              {/* AFTER layer: real WebGPU canvas (Photo) or video */}
-              {mediaKind === 'video' ? (
-                <video
-                  ref={videoAfterRef}
-                  src={mediaUrl}
-                  muted
-                  loop
-                  autoPlay
-                  playsInline
-                  className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                  style={{ filter: videoAfterFilter }}
-                />
-              ) : (
-                <canvas
-                  key={backend}
-                  ref={afterCanvasRef}
-                  aria-label="Enhanced preview"
-                  className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                />
-              )}
-
-              {/* BEFORE layer (original, clipped left of split handle) */}
-              <div
-                className="absolute inset-0 overflow-hidden pointer-events-none"
-                style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+              <span>{fileError}</span>
+              <button
+                type="button"
+                onClick={() => setFileError(null)}
+                className="shrink-0 text-red-200/80 hover:text-white"
+                aria-label="Dismiss error"
               >
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </div>
+          )}
+
+          {/* Adaptive Preview Frame (badges fixed outside zoomable scroll container) */}
+          <div className="relative w-full max-h-[68vh] flex items-center justify-center">
+            <span className="absolute top-3 left-3 sm:left-6 z-30 px-2 py-1 rounded-full bg-surface/75 backdrop-blur-md border border-outline-variant text-[12px] leading-[14px] font-medium text-on-surface pointer-events-none">
+              Before
+            </span>
+            <span className="absolute top-3 right-3 sm:right-6 z-30 px-2 py-1 rounded-full bg-surface/75 backdrop-blur-md border border-outline-variant text-[12px] leading-[14px] font-medium text-on-surface pointer-events-none">
+              After
+            </span>
+
+            <div className="w-full max-h-[68vh] overflow-auto flex items-center justify-center rounded-[16px]">
+              <div
+                ref={stageRef}
+                style={{
+                  aspectRatio: `${sourceWidth} / ${sourceHeight}`,
+                  width: zoomWidth,
+                  height: 'auto',
+                }}
+                className="relative shrink-0 rounded-[16px] overflow-hidden border border-outline-variant bg-surface-container-low select-none"
+              >
+                {/* AFTER layer: real WebGPU canvas (Photo) or video */}
                 {mediaKind === 'video' ? (
                   <video
-                    ref={videoBeforeRef}
+                    ref={videoAfterRef}
                     src={mediaUrl}
                     muted
                     loop
                     autoPlay
                     playsInline
-                    className="absolute inset-0 w-full h-full object-cover"
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                    style={{ filter: videoAfterFilter }}
                   />
                 ) : (
-                  <img
-                    src={mediaUrl}
-                    alt="Original preview"
-                    className="absolute inset-0 w-full h-full object-cover"
+                  <canvas
+                    key={backend}
+                    ref={afterCanvasRef}
+                    aria-label="Enhanced preview"
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
                   />
                 )}
-              </div>
 
-              {/* Subtle Before & After Badges */}
-              <span className="absolute top-4 left-4 z-10 px-2 py-1 rounded-full bg-surface/75 backdrop-blur-md border border-outline-variant text-[12px] leading-[14px] font-medium text-on-surface pointer-events-none">
-                Before
-              </span>
-              <span className="absolute top-4 right-4 z-10 px-2 py-1 rounded-full bg-surface/75 backdrop-blur-md border border-outline-variant text-[12px] leading-[14px] font-medium text-on-surface pointer-events-none">
-                After {mediaKind === 'image' ? (backend === 'webgpu' ? '• GPU' : '• 2D') : ''}
-              </span>
+                {/* BEFORE layer (original, clipped left of split handle) */}
+                <div
+                  className="absolute inset-0 overflow-hidden pointer-events-none"
+                  style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                >
+                  {mediaKind === 'video' ? (
+                    <video
+                      ref={videoBeforeRef}
+                      src={mediaUrl}
+                      muted
+                      loop
+                      autoPlay
+                      playsInline
+                      className="absolute inset-0 w-full h-full object-cover"
+                    />
+                  ) : (
+                    <img
+                      src={mediaUrl}
+                      alt="Original preview"
+                      className="absolute inset-0 w-full h-full object-cover"
+                    />
+                  )}
+                </div>
 
-              {/* Interactive Vertical Split Slider Handle */}
-              <div
-                role="slider"
-                tabIndex={0}
-                aria-label="Before and after comparison split"
-                aria-valuemin={5}
-                aria-valuemax={95}
-                aria-valuenow={Math.round(splitPct)}
-                onPointerDown={handleDividerPointerDown}
-                onKeyDown={handleDividerKeyDown}
-                style={{ left: `${splitPct}%` }}
-                className="absolute inset-y-0 z-20 w-8 -ml-4 flex items-center justify-center cursor-ew-resize group focus-visible:outline-none"
-              >
-                <div className="w-px h-full bg-primary/75 group-hover:bg-primary transition-colors duration-150" />
-                <div className="absolute w-7 h-7 rounded-full bg-surface-container/90 backdrop-blur-md border border-outline flex items-center justify-center text-on-surface group-hover:border-electric-violet group-focus-visible:border-electric-violet transition-colors duration-150">
-                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                    drag_indicator
-                  </span>
+                {/* Interactive Vertical Split Slider Handle */}
+                <div
+                  role="slider"
+                  tabIndex={0}
+                  aria-label="Before and after comparison split"
+                  aria-valuemin={5}
+                  aria-valuemax={95}
+                  aria-valuenow={Math.round(splitPct)}
+                  onPointerDown={handleDividerPointerDown}
+                  onPointerMove={handleDividerPointerMove}
+                  onPointerUp={handleDividerPointerUp}
+                  onPointerCancel={handleDividerPointerUp}
+                  onKeyDown={handleDividerKeyDown}
+                  style={{ left: `${splitPct}%` }}
+                  className="absolute inset-y-0 z-20 w-8 -ml-4 flex items-center justify-center cursor-ew-resize select-none touch-none group focus-visible:outline-none"
+                >
+                  <div className="w-px h-full bg-primary/75 group-hover:bg-primary transition-colors duration-150" />
+                  <div className="absolute w-7 h-7 rounded-full bg-surface-container/90 backdrop-blur-md border border-outline flex items-center justify-center text-on-surface group-hover:border-electric-violet group-focus-visible:border-electric-violet transition-colors duration-150">
+                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                      drag_indicator
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -896,8 +992,9 @@ export default function HomePage() {
 
             <button
               type="button"
+              disabled={exporting}
               onClick={handleReset}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-highest text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-container-highest disabled:opacity-50 disabled:cursor-not-allowed text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
             >
               <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
                 restart_alt
@@ -916,44 +1013,57 @@ export default function HomePage() {
         </main>
 
         {/* 3. Right Control Sidebar (3 of 10 cols) */}
-        <aside className="lg:overflow-y-auto bg-surface-container border-t lg:border-t-0 lg:border-l border-outline-variant p-4 pb-20 sm:p-6 sm:pb-20 flex flex-col gap-5 sm:gap-6">
+        <aside className="lg:overflow-y-auto bg-surface-container border-t lg:border-t-0 lg:border-l border-outline-variant p-4 pb-24 sm:p-6 sm:pb-24 flex flex-col gap-5 sm:gap-6">
           {/* Compact Upload / Replace File card */}
-          <article className="rounded-[16px] bg-surface-container-high border border-outline-variant p-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              {mediaKind === 'video' ? (
-                <div className="w-12 h-10 rounded-[8px] border border-outline-variant bg-surface-container-highest flex items-center justify-center text-on-surface-variant shrink-0">
-                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-                    movie
-                  </span>
+          <article className="rounded-[16px] bg-surface-container-high border border-outline-variant p-3 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                {mediaKind === 'video' ? (
+                  <div className="w-12 h-10 rounded-[8px] border border-outline-variant bg-surface-container-highest flex items-center justify-center text-on-surface-variant shrink-0">
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                      movie
+                    </span>
+                  </div>
+                ) : (
+                  <img
+                    src={mediaUrl}
+                    alt="Current media thumbnail"
+                    className="w-12 h-10 rounded-[8px] object-cover border border-outline-variant shrink-0"
+                  />
+                )}
+                <div className="min-w-0">
+                  <h2 className="text-[13px] leading-[18px] font-medium text-on-surface truncate">
+                    {fileName}
+                  </h2>
+                  <p className="text-[12px] leading-[16px] text-on-surface-variant tabular-nums">
+                    {sourceWidth} × {sourceHeight}
+                  </p>
                 </div>
-              ) : (
-                <img
-                  src={mediaUrl}
-                  alt="Current media thumbnail"
-                  className="w-12 h-10 rounded-[8px] object-cover border border-outline-variant shrink-0"
-                />
-              )}
-              <div className="min-w-0">
-                <h2 className="text-[13px] leading-[18px] font-medium text-on-surface truncate">
-                  {fileName}
-                </h2>
-                <p className="text-[12px] leading-[16px] text-on-surface-variant tabular-nums">
-                  {sourceWidth} × {sourceHeight}
-                </p>
               </div>
+              <label
+                className={`inline-flex items-center gap-1 px-3 py-1 rounded-[8px] bg-surface-container-highest border border-outline-variant text-on-surface transition-colors duration-150 shrink-0 ${
+                  exporting
+                    ? 'opacity-50 cursor-not-allowed pointer-events-none'
+                    : 'hover:border-outline cursor-pointer'
+                }`}
+              >
+                <span className="text-[12px] leading-[16px] font-medium">Replace</span>
+                <input
+                  type="file"
+                  accept="image/*,video/*"
+                  disabled={exporting}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (file) void loadMediaFile(file)
+                    e.target.value = ''
+                  }}
+                  className="sr-only"
+                />
+              </label>
             </div>
-            <label className="inline-flex items-center gap-1 px-3 py-1 rounded-[8px] bg-surface-container-highest border border-outline-variant text-on-surface hover:border-outline cursor-pointer transition-colors duration-150 shrink-0">
-              <span className="text-[12px] leading-[16px] font-medium">Replace</span>
-              <input
-                type="file"
-                accept="image/*,video/*"
-                onChange={(e) => {
-                  const file = e.target.files?.[0]
-                  if (file) void loadMediaFile(file)
-                }}
-                className="sr-only"
-              />
-            </label>
+            <p className="text-[11px] leading-[14px] text-on-surface-variant">
+              or drop file here
+            </p>
           </article>
 
           {/* Output Scale */}
@@ -983,9 +1093,10 @@ export default function HomePage() {
                   <button
                     key={s.id}
                     type="button"
+                    disabled={exporting}
                     aria-pressed={active}
                     onClick={() => setScaleMode(s.id)}
-                    className={`py-2 rounded-[12px] text-[12px] leading-[16px] font-medium tabular-nums transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
+                    className={`py-2 rounded-[12px] text-[12px] leading-[16px] font-medium tabular-nums transition-colors duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
                       active
                         ? 'bg-electric-violet-muted border border-electric-violet text-on-surface'
                         : 'text-on-surface-variant hover:text-on-surface'
@@ -998,33 +1109,50 @@ export default function HomePage() {
             </div>
 
             {scaleMode === 'custom' && (
-              <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[12px] leading-[14px] font-medium text-on-surface-variant">
-                    Width
-                  </span>
-                  <input
-                    type="number"
-                    min={64}
-                    max={16384}
-                    value={customW}
-                    onChange={(e) => setCustomW(Number(e.target.value))}
-                    className="w-full rounded-[12px] bg-surface-container-high border border-outline-variant text-on-surface text-[13px] tabular-nums px-3 py-1.5 outline-none focus:border-electric-violet"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[12px] leading-[14px] font-medium text-on-surface-variant">
-                    Height
-                  </span>
-                  <input
-                    type="number"
-                    min={64}
-                    max={16384}
-                    value={customH}
-                    onChange={(e) => setCustomH(Number(e.target.value))}
-                    className="w-full rounded-[12px] bg-surface-container-high border border-outline-variant text-on-surface text-[13px] tabular-nums px-3 py-1.5 outline-none focus:border-electric-violet"
-                  />
-                </label>
+              <div className="flex flex-col gap-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[12px] leading-[14px] font-medium text-on-surface-variant">
+                      Width
+                    </span>
+                    <input
+                      type="number"
+                      min={64}
+                      max={maxOutputDim}
+                      disabled={exporting}
+                      value={customW}
+                      onChange={(e) => setCustomW(Number(e.target.value))}
+                      className={`w-full rounded-[12px] bg-surface-container-high border text-on-surface text-[13px] tabular-nums px-3 py-1.5 outline-none disabled:opacity-50 ${
+                        customWInvalid
+                          ? 'border-red-500 focus:border-red-400'
+                          : 'border-outline-variant focus:border-electric-violet'
+                      }`}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[12px] leading-[14px] font-medium text-on-surface-variant">
+                      Height
+                    </span>
+                    <input
+                      type="number"
+                      min={64}
+                      max={maxOutputDim}
+                      disabled={exporting}
+                      value={customH}
+                      onChange={(e) => setCustomH(Number(e.target.value))}
+                      className={`w-full rounded-[12px] bg-surface-container-high border text-on-surface text-[13px] tabular-nums px-3 py-1.5 outline-none disabled:opacity-50 ${
+                        customHInvalid
+                          ? 'border-red-500 focus:border-red-400'
+                          : 'border-outline-variant focus:border-electric-violet'
+                      }`}
+                    />
+                  </label>
+                </div>
+                {customDimsError && (
+                  <p role="alert" className="text-[11px] leading-[15px] text-red-400">
+                    {customDimsError}
+                  </p>
+                )}
               </div>
             )}
           </section>
@@ -1041,21 +1169,25 @@ export default function HomePage() {
             <SliderField
               label="AI Clarity / Detail"
               value={clarity}
+              disabled={exporting}
               onChange={setClarity}
             />
             <SliderField
               label="Sharpness"
               value={sharpness}
+              disabled={exporting}
               onChange={setSharpness}
             />
             <SliderField
               label="Deep Blacks / Contrast"
               value={contrast}
+              disabled={exporting}
               onChange={setContrast}
             />
             <SliderField
               label="Color Vibrance"
               value={vibrance}
+              disabled={exporting}
               onChange={setVibrance}
             />
           </section>
@@ -1080,31 +1212,48 @@ export default function HomePage() {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-on-surface-variant">Trim Start (s)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.1"
-                    value={trimStart}
-                    onChange={(e) => setTrimStart(e.target.value)}
-                    placeholder="0"
-                    className="w-full rounded-[10px] bg-surface-container border border-outline-variant text-on-surface text-[12px] tabular-nums px-2.5 py-1.5 outline-none focus:border-electric-violet"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-on-surface-variant">Trim End (s)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.1"
-                    value={trimEnd}
-                    onChange={(e) => setTrimEnd(e.target.value)}
-                    placeholder={videoDurationSec > 0 ? String(videoDurationSec) : 'End'}
-                    className="w-full rounded-[10px] bg-surface-container border border-outline-variant text-on-surface text-[12px] tabular-nums px-2.5 py-1.5 outline-none focus:border-electric-violet"
-                  />
-                </label>
+              <div className="flex flex-col gap-1.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] text-on-surface-variant">Trim Start (s)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.1"
+                      disabled={exporting}
+                      value={trimStart}
+                      onChange={(e) => setTrimStart(e.target.value)}
+                      placeholder="0"
+                      className={`w-full rounded-[10px] bg-surface-container border text-on-surface text-[12px] tabular-nums px-2.5 py-1.5 outline-none disabled:opacity-50 ${
+                        trimError
+                          ? 'border-red-500 focus:border-red-400'
+                          : 'border-outline-variant focus:border-electric-violet'
+                      }`}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] text-on-surface-variant">Trim End (s)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.1"
+                      disabled={exporting}
+                      value={trimEnd}
+                      onChange={(e) => setTrimEnd(e.target.value)}
+                      placeholder={videoDurationSec > 0 ? String(videoDurationSec) : 'End'}
+                      className={`w-full rounded-[10px] bg-surface-container border text-on-surface text-[12px] tabular-nums px-2.5 py-1.5 outline-none disabled:opacity-50 ${
+                        trimError
+                          ? 'border-red-500 focus:border-red-400'
+                          : 'border-outline-variant focus:border-electric-violet'
+                      }`}
+                    />
+                  </label>
+                </div>
+                {trimError && (
+                  <p role="alert" className="text-[11px] leading-[15px] text-red-400">
+                    {trimError}
+                  </p>
+                )}
               </div>
 
               <label className="flex flex-col gap-1">
@@ -1115,21 +1264,32 @@ export default function HomePage() {
                   type="number"
                   min={1}
                   step="1"
+                  disabled={exporting}
                   value={targetSizeMB}
                   onChange={(e) => setTargetSizeMB(e.target.value)}
                   placeholder="Auto quality"
-                  className="w-full rounded-[10px] bg-surface-container border border-outline-variant text-on-surface text-[12px] tabular-nums px-2.5 py-1.5 outline-none focus:border-electric-violet"
+                  className={`w-full rounded-[10px] bg-surface-container border text-on-surface text-[12px] tabular-nums px-2.5 py-1.5 outline-none disabled:opacity-50 ${
+                    targetSizeError
+                      ? 'border-red-500 focus:border-red-400'
+                      : 'border-outline-variant focus:border-electric-violet'
+                  }`}
                 />
+                {targetSizeError && (
+                  <p role="alert" className="text-[11px] leading-[15px] text-red-400">
+                    {targetSizeError}
+                  </p>
+                )}
               </label>
 
               <label className="flex items-center justify-between gap-3 pt-0.5 cursor-pointer">
                 <span className="text-[12px] font-medium text-on-surface">Mute Audio</span>
                 <button
                   type="button"
+                  disabled={exporting}
                   role="switch"
                   aria-checked={muteAudio}
                   onClick={() => setMuteAudio((v) => !v)}
-                  className={`relative h-5 w-9 rounded-full transition-colors duration-150 ${
+                  className={`relative h-5 w-9 rounded-full transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
                     muteAudio ? 'bg-electric-violet' : 'bg-surface-container-highest border border-outline-variant'
                   }`}
                 >
@@ -1218,9 +1378,10 @@ export default function HomePage() {
                     <button
                       key={mode.id}
                       type="button"
+                      disabled={exporting}
                       aria-pressed={active}
                       onClick={() => handleAiModeSelect(mode.id)}
-                      className={`py-1 rounded-[8px] text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
+                      className={`py-1 rounded-[8px] text-[12px] leading-[16px] font-medium transition-colors duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet ${
                         active
                           ? 'bg-electric-violet-muted border border-electric-violet text-on-surface'
                           : 'text-on-surface-variant hover:text-on-surface'
@@ -1306,8 +1467,8 @@ export default function HomePage() {
                 <div className="flex items-center justify-between gap-2 text-[11px] text-on-surface-variant">
                   <span className="truncate">
                     {modelInfo
-                      ? `Ready: ${modelInfo.name} (${(modelInfo.sizeBytes / (1024 * 1024)).toFixed(1)} MB • cached)`
-                      : 'realesr-general-x4v3 downloads automatically'}
+                      ? `AI model ready (${(modelInfo.sizeBytes / (1024 * 1024)).toFixed(1)} MB cached)`
+                      : 'Auto-downloads AI model once'}
                   </span>
                 </div>
               )}
@@ -1322,14 +1483,16 @@ export default function HomePage() {
 function SliderField({
   label,
   value,
+  disabled,
   onChange,
 }: {
   label: string
   value: number
+  disabled?: boolean
   onChange: (next: number) => void
 }) {
   return (
-    <label className="w-full flex flex-col gap-2">
+    <label className={`w-full flex flex-col gap-2 ${disabled ? 'opacity-50' : ''}`}>
       <div className="flex items-center justify-between">
         <span className="text-[13px] leading-[18px] font-medium text-on-surface">
           {label}
@@ -1343,9 +1506,10 @@ function SliderField({
         min={0}
         max={100}
         step={1}
+        disabled={disabled}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="studio-slider w-full cursor-pointer"
+        className="studio-slider w-full cursor-pointer disabled:cursor-not-allowed"
         style={sliderTrackStyle(value)}
       />
     </label>
