@@ -92,12 +92,13 @@ type GpuNavigator = Navigator & {
   }
 }
 
-const GPU_USAGE_TEXTURE_BINDING = 0x04
-const GPU_USAGE_COPY_SRC = 0x01
-const GPU_USAGE_COPY_DST = 0x08
-const GPU_USAGE_RENDER_ATTACHMENT = 0x10
-const GPU_USAGE_UNIFORM = 0x40
-const GPU_USAGE_MAP_READ = 0x0001
+const GPU_TEX_USAGE_COPY_SRC = 0x01
+const GPU_TEX_USAGE_COPY_DST = 0x02
+const GPU_TEX_USAGE_TEXTURE_BINDING = 0x04
+const GPU_TEX_USAGE_RENDER_ATTACHMENT = 0x10
+const GPU_BUF_USAGE_COPY_DST = 0x0008
+const GPU_BUF_USAGE_UNIFORM = 0x0040
+const GPU_BUF_USAGE_MAP_READ = 0x0001
 const GPU_MAP_MODE_READ = 0x0001
 
 export const ENHANCE_WGSL = /* wgsl */ `
@@ -458,7 +459,7 @@ export class ImageEnhanceEngine {
       // 8 floats * 4 bytes = 32 bytes (16-byte aligned)
       this.uniformBuffer = device.createBuffer({
         size: 32,
-        usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+        usage: GPU_BUF_USAGE_UNIFORM | GPU_BUF_USAGE_COPY_DST,
       })
 
       const initError = await device.popErrorScope()
@@ -612,7 +613,10 @@ export class ImageEnhanceEngine {
       const tex = this.device.createTexture({
         size: { width: bitmap.width, height: bitmap.height, depthOrArrayLayers: 1 },
         format: 'rgba8unorm',
-        usage: GPU_USAGE_TEXTURE_BINDING | GPU_USAGE_COPY_DST | GPU_USAGE_RENDER_ATTACHMENT,
+        usage:
+          GPU_TEX_USAGE_TEXTURE_BINDING |
+          GPU_TEX_USAGE_COPY_DST |
+          GPU_TEX_USAGE_RENDER_ATTACHMENT,
       })
 
       this.device.queue.copyExternalImageToTexture(
@@ -801,7 +805,10 @@ export class ImageEnhanceEngine {
       const srcTex = this.device.createTexture({
         size: { width: texW, height: texH, depthOrArrayLayers: 1 },
         format: 'rgba8unorm',
-        usage: GPU_USAGE_TEXTURE_BINDING | GPU_USAGE_COPY_DST | GPU_USAGE_RENDER_ATTACHMENT,
+        usage:
+          GPU_TEX_USAGE_TEXTURE_BINDING |
+          GPU_TEX_USAGE_COPY_DST |
+          GPU_TEX_USAGE_RENDER_ATTACHMENT,
       })
 
       let uploadBitmap: ImageBitmap = inputBitmap
@@ -818,14 +825,14 @@ export class ImageEnhanceEngine {
       const targetTex = this.device.createTexture({
         size: { width: outW, height: outH, depthOrArrayLayers: 1 },
         format: 'rgba8unorm',
-        usage: GPU_USAGE_RENDER_ATTACHMENT | GPU_USAGE_COPY_SRC,
+        usage: GPU_TEX_USAGE_RENDER_ATTACHMENT | GPU_TEX_USAGE_COPY_SRC,
       })
 
       const unpaddedBytesPerRow = outW * 4
       const bytesPerRow = alignTo256(unpaddedBytesPerRow)
       const readBuffer = this.device.createBuffer({
         size: bytesPerRow * outH,
-        usage: GPU_USAGE_COPY_DST | GPU_USAGE_MAP_READ,
+        usage: GPU_BUF_USAGE_COPY_DST | GPU_BUF_USAGE_MAP_READ,
       })
 
       try {

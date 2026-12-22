@@ -140,7 +140,15 @@ export default function HomePage() {
     })
   }, [])
 
-  // Engine init + default sample bitmap
+  // Re-attach preview canvas cleanly whenever mediaKind or backend switches (fresh canvas for 2D fallback)
+  useEffect(() => {
+    const engine = engineRef.current
+    if (!engine) return
+    if (mediaKind === 'image' && afterCanvasRef.current) {
+      engine.attachPreviewCanvas(afterCanvasRef.current)
+      scheduleRender()
+    }
+  }, [mediaKind, backend, scheduleRender])
   useEffect(() => {
     const engine = new ImageEnhanceEngine()
     engine.setOnBackendChange((nextBackend) => {
@@ -723,7 +731,7 @@ export default function HomePage() {
               aria-label="Export format"
               value={format}
               onChange={(e) => setFormat(e.target.value)}
-              className="studio-select appearance-none rounded-[12px] bg-surface-container-high border border-outline-variant hover:border-outline text-on-surface text-[12px] leading-[16px] font-medium pl-2.5 sm:pl-3 pr-7 py-2 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
+              className="rounded-[12px] bg-surface-container-high border border-outline-variant hover:border-outline text-on-surface text-[12px] leading-[16px] font-medium pl-3 pr-2 py-2 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-electric-violet"
             >
               {formatOptions.map((opt) => (
                 <option key={opt} value={opt}>
@@ -731,12 +739,6 @@ export default function HomePage() {
                 </option>
               ))}
             </select>
-            <span
-              className="material-symbols-outlined text-[15px] text-on-surface-variant pointer-events-none absolute right-1.5 sm:right-2 top-1/2 -translate-y-1/2"
-              aria-hidden="true"
-            >
-              expand_more
-            </span>
           </div>
 
           <button
@@ -799,8 +801,9 @@ export default function HomePage() {
                 />
               ) : (
                 <canvas
+                  key={backend}
                   ref={afterCanvasRef}
-                  aria-label="Enhanced WebGPU preview"
+                  aria-label="Enhanced preview"
                   className="absolute inset-0 w-full h-full object-cover pointer-events-none"
                 />
               )}
